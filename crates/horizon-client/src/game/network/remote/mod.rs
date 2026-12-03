@@ -251,6 +251,10 @@ pub(super) struct Tracked {
     silent: bool,
     /// `Entity.vehicle`: the entity it rides (`SetPassengers`), whatever either one's type.
     pub(in crate::game) vehicle: Option<u32>,
+    /// Last-received `SetEntityData` entries keyed by vanilla metadata index,
+    /// retained so Studio replay initial snapshots can re-emit synced metadata
+    /// (baby state, slime size, custom names, variants, etc.) at timestamp 0.
+    synced_data: std::collections::BTreeMap<u8, (i32, Value)>,
 }
 
 /// `Entity.startRiding` / `removePassenger` for a `SetPassengers` packet: the
@@ -2816,6 +2820,7 @@ impl Game<'_> {
                     codec_base: position,
                     silent: false,
                     vehicle: None,
+                    synced_data: std::collections::BTreeMap::new(),
                 },
             );
         }
@@ -3763,6 +3768,11 @@ impl Game<'_> {
             }
             C::SetEntityData(p) => {
                 if let Some(r) = self.remote.as_mut() {
+                    if let Some(t) = r.entities.get_mut(&p.id) {
+                        for (index, serializer, value) in &p.values {
+                            t.synced_data.insert(*index, (*serializer, value.clone()));
+                        }
+                    }
                     for (index, _, value) in &p.values {
                         if let (4, Value::Bool(silent)) = (index, value) {
                             if p.id == r.entity_id {
@@ -10476,6 +10486,24 @@ impl Remote {
         self.menu_title_snapshot.clone()
     }
 
+    /// Server's last-reported position codec base for a tracked entity.
+    pub(in crate::game) fn entity_codec_base(&self, id: i32) -> Option<[f64; 3]> {
+        self.entities.get(&id).map(|t| t.codec_base)
+    }
+
+    /// Cached `SetEntityData` entries last received from the server for a tracked entity.
+    pub(in crate::game) fn entity_synced_data(&self, id: i32) -> Vec<(u8, i32, Value)> {
+        self.entities
+            .get(&id)
+            .map(|t| {
+                t.synced_data
+                    .iter()
+                    .map(|(&index, (serializer, value))| (index, *serializer, value.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Resolve registry keys only when registries or the dimension change.
     fn resolve_clocks(&mut self) {
         self.overworld_clock = self
@@ -11116,6 +11144,7 @@ pub(crate) mod tests {
                     codec_base: [0.0; 3],
                     silent: false,
                     vehicle: None,
+                    synced_data: std::collections::BTreeMap::new(),
                 },
             );
 
@@ -14850,6 +14879,7 @@ pub(crate) mod tests {
             codec_base: [0.0, 64.0, 0.0],
             silent: false,
             vehicle: None,
+            synced_data: std::collections::BTreeMap::new(),
         };
         let mut entities = HashMap::from([
             (42, tracked("minecraft:player")),
@@ -14888,6 +14918,7 @@ pub(crate) mod tests {
                 codec_base: [8.5, 64.0, -3.5],
                 silent: false,
                 vehicle: None,
+                synced_data: std::collections::BTreeMap::new(),
             },
         );
         let player = Some((2, [0.5, 70.0, 0.5], false));
@@ -14932,6 +14963,7 @@ pub(crate) mod tests {
                 codec_base: [8.5, 64.0, -3.5],
                 silent: true,
                 vehicle: None,
+                synced_data: std::collections::BTreeMap::new(),
             },
         );
         let state = super::entity_sound_state(7, None, None, &tracked, None).unwrap();

@@ -850,12 +850,12 @@ impl Game<'_> {
             count += 1;
         }
 
-        // 4. Encode already-spawned resident mobs into AddEntity packets so entities present
-        // before recording starts still appear when playing back the `.mcpr` archive.
+        // 4. Encode already-spawned resident mobs into AddEntity + SetEntityData packets so
+        // entities present before recording starts still appear accurately during playback.
         let mut mob_count = 0;
         if let Some(entity_types) = r.builtin.get("minecraft:entity_type") {
             for mob in &self.mobs {
-                if mob.id as i32 == r.entity_id {
+                if !should_snapshot_mob(mob.removed, mob.id as i32, r.entity_id) {
                     continue;
                 }
                 let uuid = self
@@ -865,11 +865,16 @@ impl Game<'_> {
                     .copied()
                     .map(horizon_client::lan::playerdata::ints_uuid)
                     .unwrap_or(u128::from(mob.id));
+                let position = r.entity_codec_base(mob.id as i32).unwrap_or([
+                    mob.position.x,
+                    mob.position.y,
+                    mob.position.z,
+                ]);
                 if let Some(pkt) = build_mob_snapshot_packet(
                     mob.id as i32,
                     uuid,
                     &mob.kind.id,
-                    [mob.position.x, mob.position.y, mob.position.z],
+                    position,
                     [mob.velocity.x, mob.velocity.y, mob.velocity.z],
                     mob.head_pitch,
                     mob.yaw,
@@ -877,6 +882,12 @@ impl Game<'_> {
                     entity_types,
                 ) {
                     record_cb(pkt);
+                    if let Some(meta_pkt) = build_mob_metadata_packet(
+                        mob.id as i32,
+                        r.entity_synced_data(mob.id as i32),
+                    ) {
+                        record_cb(meta_pkt);
+                    }
                     mob_count += 1;
                 }
             }
@@ -885,6 +896,22 @@ impl Game<'_> {
             "Studio Recorder: Dumped initial world snapshot ({count} chunks, {mob_count} mobs) at timestamp 0ms"
         );
     }
+}
+
+fn should_snapshot_mob(removed: bool, mob_id: i32, local_entity_id: i32) -> bool {
+    !removed && mob_id != local_entity_id
+}
+
+fn build_mob_metadata_packet(
+    id: i32,
+    values: Vec<(u8, i32, horizon_protocol::entity_data::Value)>,
+) -> Option<horizon_protocol::packets::play::Clientbound> {
+    if values.is_empty() {
+        return None;
+    }
+    Some(horizon_protocol::packets::play::Clientbound::SetEntityData(
+        horizon_protocol::packets::play::SetEntityData { id, values },
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -963,5 +990,38 @@ mod tests {
             .is_none(),
             "unknown entity type must be skipped cleanly"
         );
+    }
+
+    #[test]
+    fn mob_snapshot_skips_removed_and_local_player_mobs() {
+        assert!(should_snapshot_mob(false, 42, 7));
+        assert!(!should_snapshot_mob(true, 42, 7));
+        assert!(!should_snapshot_mob(false, 7, 7));
+        assert!(!should_snapshot_mob(true, 7, 7));
+    }
+
+    #[test]
+    fn mob_metadata_packet_emits_synced_data_and_skips_empty() {
+        assert!(build_mob_metadata_packet(42, Vec::new()).is_none());
+
+        let values = vec![
+            (
+                16,
+                horizon_protocol::entity_data::serializer::BOOLEAN,
+                horizon_protocol::entity_data::Value::Bool(true),
+            ),
+            (
+                18,
+                horizon_protocol::entity_data::serializer::INT,
+                horizon_protocol::entity_data::Value::Int(4),
+            ),
+        ];
+        let pkt = build_mob_metadata_packet(42, values.clone())
+            .expect("non-empty synced data must produce SetEntityData");
+        let horizon_protocol::packets::play::Clientbound::SetEntityData(data) = pkt else {
+            panic!("expected Clientbound::SetEntityData");
+        };
+        assert_eq!(data.id, 42);
+        assert_eq!(data.values, values);
     }
 }
